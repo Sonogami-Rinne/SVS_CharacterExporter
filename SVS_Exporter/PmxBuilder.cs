@@ -1137,6 +1137,15 @@ internal class PmxBuilder
 		//}
 	}
 
+	// Some IL2CPP interop builds only restore the throwing GetTriangles wrapper.
+	// Follow Unity's original access check and apply the submesh base vertex.
+	private static int[] ReadTriangles(Mesh mesh, int submesh)
+	{
+		if (!mesh.CheckCanAccessSubmeshTriangles(submesh))
+			return System.Array.Empty<int>();
+		return mesh.GetTrianglesImpl(submesh, true);
+	}
+
 	public void CreateMeshList()
 	{
 		//string[] source = new string[0];
@@ -1217,7 +1226,7 @@ internal class PmxBuilder
 			int vertexOffset = pmxFile.VertexList.Count;
             for (int j = 0; j < mesh.subMeshCount; j++)
 			{
-				int[] triangles = mesh.GetTriangles(j);
+				int[] triangles = ReadTriangles(mesh, j);
 				AddFaceList(triangles, vertexCount);
 				if (j < componentsInChildren[i].sharedMaterials.Length)
 				{
@@ -1230,7 +1239,7 @@ internal class PmxBuilder
 			}
 			if (string.CompareOrdinal(componentsInChildren[i].name, "cf_O_eyeline") == 0)
 			{
-				int[] triangles2 = mesh.GetTriangles(0);
+				int[] triangles2 = ReadTriangles(mesh, 0);
 				AddFaceList(triangles2, vertexCount);
 				for (int k = 1; k < 2; k++)
 				{
@@ -1507,7 +1516,7 @@ internal class PmxBuilder
             UnityEngine.Vector3[] vertices = mesh.vertices;
             for (int j = 0; j < mesh.subMeshCount; j++)
             {
-                int[] triangles = mesh.GetTriangles(j);
+                int[] triangles = ReadTriangles(mesh, j);
                 AddFaceList(triangles, vertexCount);
                 CreateMaterial(meshRenderer.sharedMaterials[j], sMRData.SMRMaterialNames[j], triangles.Length);
             }
@@ -1721,30 +1730,39 @@ internal class PmxBuilder
     }
     private uint[] FetchGPUData(Mesh mesh, int subMeshIndex, int shaderPass)
     {
+        const int size = 2048;
         Material mat = gameObjectMeshCopier.GetComponent<SkinnedMeshRenderer>().sharedMaterial;
+        RenderTexture previous = RenderTexture.active;
+        Texture2D readback = null;
+        CommandBuffer cmd = null;
+        Color[] colors;
+        RenderTexture rd = RenderTexture.GetTemporary(size, size, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+        try
+        {
+            rd.filterMode = FilterMode.Point;
+            mat.SetInt("_TextureWidth", size);
+            mat.SetInt("_TextureHeight", size);
+            cmd = new CommandBuffer();
+            cmd.SetRenderTarget(rd);
+            cmd.ClearRenderTarget(true, true, Color.white);
+            cmd.DrawMesh(mesh, Matrix4x4.identity, mat, subMeshIndex, shaderPass);
+            Graphics.ExecuteCommandBuffer(cmd);
 
-        RenderTexture rd = RenderTexture.GetTemporary(2048, 2048, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
-        Texture2D text = new Texture2D(2048, 2048, TextureFormat.RGBAHalf, false, true);
-
-        rd.antiAliasing = 1;
-        rd.filterMode = FilterMode.Point;
-        rd.Create();
-        mat.SetInt("_TextureWidth", 2048);
-        mat.SetInt("_TextureHeight", 2048);
-        CommandBuffer cmd = new CommandBuffer();
-        cmd.SetRenderTarget(rd);
-        cmd.ClearRenderTarget(true, true, Color.white);
-        cmd.DrawMesh(mesh, Matrix4x4.identity, mat, subMeshIndex, shaderPass);
-        Graphics.ExecuteCommandBuffer(cmd);
-
-        RenderTexture tmp = RenderTexture.active;
-        RenderTexture.active = rd;
-        text.ReadPixels(new Rect(0, 0, 2048, 2048), 0, 0);
-        text.Apply();
-        RenderTexture.active = tmp;
-        cmd.Release();
-        RenderTexture.ReleaseTemporary(rd);
-        Color[] colors = text.GetPixels();
+            readback = new Texture2D(size, size, TextureFormat.RGBAHalf, false, true);
+            RenderTexture.active = rd;
+            readback.ReadPixels(new Rect(0, 0, size, size), 0, 0);
+            // Only the CPU copy is needed. Apply would upload it back to the GPU.
+            colors = readback.GetPixels();
+        }
+        finally
+        {
+            RenderTexture.active = previous;
+            cmd?.Release();
+            RenderTexture.ReleaseTemporary(rd);
+            // Multiple submeshes can be read back in one frame.
+            if (readback != null)
+                Texture2D.DestroyImmediate(readback);
+        }
         uint[] data = new uint[colors.Length];
         for (int i = 0; i < colors.Length; i++)
         {
